@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/net/proxy"
 	"io"
 	"log/slog"
 	"math"
@@ -147,13 +148,22 @@ type Client struct {
 }
 
 func NewClient(token string, logger *slog.Logger) *Client {
+	return NewClientWithProxy(token, logger, nil)
+}
+func NewClientWithProxy(token string, logger *slog.Logger, dial proxy.ContextDialer) *Client {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	if dial != nil {
+		transport.DialContext = dial.DialContext
 	}
 	return &Client{
 		baseURL: fmt.Sprintf("https://api.telegram.org/bot%s", token),
 		httpClient: &http.Client{
-			Timeout: defaultAttemptTimeout,
+			Transport: transport,
+			Timeout:   defaultAttemptTimeout,
 		},
 		logger:         logger,
 		attemptTimeout: defaultAttemptTimeout,
@@ -182,20 +192,6 @@ func (c *Client) chatLimiter(chatID int64) *limiter {
 		c.chatLimits[chatID] = l
 	}
 	return l
-}
-
-func (c *Client) ApproveChatJoinRequest(ctx context.Context, chatID int64, userID int64) error {
-	return c.call(ctx, "approveChatJoinRequest", map[string]any{
-		"chat_id": chatID,
-		"user_id": userID,
-	}, nil)
-}
-
-func (c *Client) DeclineChatJoinRequest(ctx context.Context, chatID int64, userID int64) error {
-	return c.call(ctx, "declineChatJoinRequest", map[string]any{
-		"chat_id": chatID,
-		"user_id": userID,
-	}, nil)
 }
 
 func (c *Client) Ban(ctx context.Context, chatID int64, userID int64) error {
@@ -275,7 +271,7 @@ func (c *Client) SetWebhook(ctx context.Context, webhookURL string, secret strin
 	return c.call(ctx, "setWebhook", map[string]any{
 		"url":             webhookURL,
 		"secret_token":    secret,
-		"allowed_updates": []string{"message", "callback_query", "chat_member", "chat_join_request"},
+		"allowed_updates": AllowedUpdates,
 	}, nil)
 }
 
@@ -291,6 +287,10 @@ func (c *Client) callChat(ctx context.Context, method string, chatID int64, payl
 		return fmt.Errorf("marshal payload: %w", err)
 	}
 
+	attemptTimeout := c.attemptTimeout
+	if method == "getUpdates" {
+		attemptTimeout = time.Duration(payload["timeout"].(int)+15) * time.Second
+	}
 	deadline := time.Now().Add(c.callTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
@@ -298,6 +298,9 @@ func (c *Client) callChat(ctx context.Context, method string, chatID int64, payl
 
 	var lastErr error
 	for attempt := 1; attempt <= c.maxAttempts; attempt++ {
+		start := time.Now()
+		log := c.logger.With("method", method, "attempt", attempt)
+		log.Debug("telegram request queued", "bytes", len(body), "chat_id", payload["chat_id"], "user_id", payload["user_id"])
 		if err := c.global.wait(ctx); err != nil {
 			return fmt.Errorf("%s: wait global limiter: %w", method, err)
 		}
@@ -307,9 +310,11 @@ func (c *Client) callChat(ctx context.Context, method string, chatID int64, payl
 			}
 		}
 
-		attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout)
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		log.Debug("telegram request started", "limiter_wait", time.Since(start).String())
 		callErr := c.do(attemptCtx, method, body, out)
 		cancel()
+		log.Debug("telegram attempt finished", "ok", callErr == nil, "elapsed", time.Since(start).String())
 		if callErr == nil {
 			return nil
 		}
@@ -353,7 +358,11 @@ func (c *Client) do(ctx context.Context, method string, body []byte, out any) er
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	client := *c.httpClient
+	if method == "getUpdates" {
+		client.Timeout = 0
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("telegram request failed: %w", err)
 	}
@@ -364,6 +373,7 @@ func (c *Client) do(ctx context.Context, method string, body []byte, out any) er
 		return fmt.Errorf("read response body: %w", err)
 	}
 
+	c.logger.Debug("telegram response", "method", method, "status", resp.StatusCode, "bytes", len(respBody))
 	var envelope struct {
 		OK          bool            `json:"ok"`
 		ErrorCode   int             `json:"error_code"`
@@ -378,7 +388,7 @@ func (c *Client) do(ctx context.Context, method string, body []byte, out any) er
 		return &APIError{
 			Method:      method,
 			StatusCode:  resp.StatusCode,
-			Description: truncate(strings.TrimSpace(string(respBody)), 200),
+			Description: "invalid JSON response",
 		}
 	}
 	if !envelope.OK {
@@ -431,4 +441,10 @@ func truncate(value string, limit int) string {
 		return value
 	}
 	return string(runes[:limit]) + "..."
+}
+
+var AllowedUpdates = []string{"message", "callback_query", "chat_member", "my_chat_member"}
+
+func (c *Client) Call(ctx context.Context, method string, p map[string]any, out any) error {
+	return c.call(ctx, method, p, out)
 }

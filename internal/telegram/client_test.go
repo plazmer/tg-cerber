@@ -76,7 +76,7 @@ func TestCallRetriesOnServerError(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 	})
 
-	if err := client.ApproveChatJoinRequest(context.Background(), -100, 7); err != nil {
+	if err := client.UnbanChatMember(context.Background(), -100, 7); err != nil {
 		t.Fatalf("expected success after retries, got %v", err)
 	}
 	if got := atomic.LoadInt32(&calls); got != 3 {

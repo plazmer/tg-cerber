@@ -1,0 +1,26 @@
+[Unit]
+Description=Telegram Cerber moderation bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tg-cerber
+Group=tg-cerber
+StateDirectory=tg-cerber
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/tg-cerber
+ExecStart=/opt/tg-cerber/cerber
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=45s
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
